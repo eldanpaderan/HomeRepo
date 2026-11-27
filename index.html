@@ -2364,6 +2364,13 @@ renderBudget();
         <input type="checkbox" id="prod-autobackup-toggle" style="accent-color:#14b8a6;width:12px;height:12px;cursor:pointer;" checked/>
         <label for="prod-autobackup-toggle" style="font-family:'DM Mono',monospace;font-size:0.58rem;letter-spacing:0.06em;color:rgba(255,255,255,0.3);cursor:pointer;">Auto-backup</label>
       </div>
+      <div id="prod-backup-health" class="prod-backup-health" data-state="pending" title="">
+        <span class="pbh-dot" id="pbh-dot"></span>
+        <div class="pbh-text">
+          <div class="pbh-last" id="pbh-last">Last Backup: &mdash;</div>
+          <div class="pbh-status" id="pbh-status">Pending</div>
+        </div>
+      </div>
       <input type="file" id="prod-restore-file" accept=".json" style="display:none"/>
       <button class="prod-close-btn" id="prod-close-btn">&#x2715; Close</button>
     </div>
@@ -2878,6 +2885,16 @@ renderBudget();
 .focus-break-chip:disabled{opacity:0.45;cursor:not-allowed;}
 .focus-break-info{font-family:'DM Mono',monospace;font-size:0.62rem;line-height:1.7;color:rgba(255,255,255,0.45);text-align:center;min-height:2.4em;}
 .focus-break-info b{color:rgba(255,255,255,0.8);font-weight:600;}
+/* Backup health indicator */
+.prod-backup-health{display:flex;align-items:flex-start;gap:0.4rem;padding:0.25rem 0.1rem 0.15rem;font-family:'DM Mono',monospace;}
+.pbh-dot{width:7px;height:7px;border-radius:50%;margin-top:0.22rem;flex-shrink:0;background:#f59e0b;}
+.pbh-last{font-size:0.56rem;letter-spacing:0.04em;color:rgba(255,255,255,0.35);line-height:1.4;}
+.pbh-status{font-size:0.58rem;letter-spacing:0.06em;font-weight:600;color:#f59e0b;}
+.prod-backup-health[data-state="successful"] .pbh-dot{background:#10b981;}
+.prod-backup-health[data-state="successful"] .pbh-status{color:#10b981;}
+.prod-backup-health[data-state="failed"] .pbh-dot{background:#f43f5e;}
+.prod-backup-health[data-state="failed"] .pbh-status{color:#f43f5e;}
+@media(max-width:640px){.prod-backup-health .pbh-text{display:none;}}
 .planner-progress-row{display:flex;align-items:center;gap:1rem;margin-bottom:1.25rem;}
 .planner-pct{font-family:'DM Mono',monospace;font-size:0.65rem;color:#14b8a6;white-space:nowrap;}
 .planner-prog-track{flex:1;height:3px;background:rgba(255,255,255,0.07);border-radius:2px;overflow:hidden;}
@@ -3000,7 +3017,24 @@ function loadState(){
   try{const r=localStorage.getItem(LS_PROD);if(r)Object.assign(state,JSON.parse(r));}catch(e){console.warn('[Productivity] load error',e);}
   try{const r=localStorage.getItem(LS_SETTINGS);if(r)Object.assign(settings,JSON.parse(r));}catch(e){}
 }
-function saveState(){try{localStorage.setItem(LS_PROD,JSON.stringify(state));}catch(e){console.warn('[Productivity] save error',e);}}
+function saveState(){
+  const json=JSON.stringify(state);
+  try{ localStorage.setItem(LS_PROD,json); return true; }
+  catch(e){
+    if(_isQuotaError(e)){
+      // Live data outranks backups: free the OLDEST AUTOMATIC backup snapshots only, then retry once.
+      const freed=_evictAutoBackupsOnDisk();
+      try{
+        localStorage.setItem(LS_PROD,json);
+        if(freed) console.warn('[Productivity] storage was full: removed '+freed+' oldest automatic backup(s) so your changes could be saved.');
+        return true;
+      }catch(e2){ e=e2; }
+    }
+    console.warn('[Productivity] save error',e);
+    _notifySaveFailure(e);      // previously silent -> changes (e.g. "archived") vanished after refresh
+    return false;
+  }
+}
 function saveSettings(){try{localStorage.setItem(LS_SETTINGS,JSON.stringify(settings));}catch(e){}}
 
 /* ══════════════════════════════════════════
@@ -3010,6 +3044,8 @@ function saveSettings(){try{localStorage.setItem(LS_SETTINGS,JSON.stringify(sett
 const BACKUP_VERSION = '2.0';
 const BACKUP_MAX     = 10;
 let   _autoBackupEnabled = true;
+const BACKUP_INTERVAL_MS = 10*60*1000;                       // unchanged 10-minute schedule
+const LS_BACKUP_META     = 'homeRepo_productivity_backup_meta'; // small status record; backup format untouched
 
 /* ── Build a full snapshot object ── */
 function _buildSnapshot(){
@@ -3099,18 +3135,169 @@ function validateStateIntegrity(){
 }
 
 /* ── AUTO BACKUP (rolling BACKUP_MAX, respects toggle) ── */
-function createBackup(){
-  if(!_autoBackupEnabled) return;
+/* ── Backup reliability helpers ── */
+let _backupBusy=false;
+let _backupSchedulerStarted=false;
+let _lastSaveWarnAt=0;
+let _backupMeta={lastSuccessAt:0,lastAttemptAt:0,lastCheckAt:0,status:'pending',error:null,unchanged:false};
+
+function _isQuotaError(e){
+  return !!e&&(e.name==='QuotaExceededError'||e.name==='NS_ERROR_DOM_QUOTA_REACHED'||e.code===22||e.code===1014||/quota/i.test(String(e.message||'')));
+}
+
+/* list is newest-first. Removes the oldest HALF (min 1) of AUTOMATIC snapshots.
+   Manual snapshots (_isAutoBackup===false) are never touched; snapshots from the original v1
+   format have no flag and were always automatic. */
+function _pruneOldestAuto(list,protectFirst){
+  const autoIdx=[];
+  list.forEach((s,i)=>{ if(!(protectFirst&&i===0)&&s&&typeof s==='object'&&s._isAutoBackup!==false) autoIdx.push(i); });
+  if(!autoIdx.length) return {list:list,removed:0};
+  const n=Math.max(1,Math.ceil(autoIdx.length/2));
+  const drop=new Set(autoIdx.slice(-n));            // highest indices = oldest
+  return {list:list.filter((s,i)=>!drop.has(i)),removed:n};
+}
+
+function _evictAutoBackupsOnDisk(){
+  const list=_getStoredBackups();
+  if(!Array.isArray(list)||!list.length) return 0;
+  const r=_pruneOldestAuto(list,false);
+  if(!r.removed) return 0;
+  try{ localStorage.setItem(LS_BACKUP,JSON.stringify(r.list)); return r.removed; }catch(e){ return 0; }
+}
+
+/* The ONE place a snapshot is written into the Backup History store (auto + manual).
+   On a full store: drop the oldest automatic snapshots (never the one being saved), retry ONCE. */
+function _saveBackupSnapshot(snap){
+  let list=_getStoredBackups(); if(!Array.isArray(list)) list=[];
+  list.unshift(snap);
+  if(list.length>BACKUP_MAX) list=list.slice(0,BACKUP_MAX);
+  try{ localStorage.setItem(LS_BACKUP,JSON.stringify(list)); return {ok:true,evicted:0}; }
+  catch(e){
+    if(!_isQuotaError(e)) return {ok:false,error:e,evicted:0};
+    const r=_pruneOldestAuto(list,true);
+    if(!r.removed) return {ok:false,error:e,evicted:0};
+    try{
+      localStorage.setItem(LS_BACKUP,JSON.stringify(r.list));
+      console.warn('[Productivity] backup store was full: removed '+r.removed+' oldest automatic snapshot(s) and retried.');
+      return {ok:true,evicted:r.removed};
+    }catch(e2){ return {ok:false,error:e2,evicted:0}; }
+  }
+}
+
+function _sameBackupContent(a,b){
+  // settings.categories is derived from the tasks (rewritten whenever a list renders) - not user data, so it is ignored here
+  const st=s=>{ const o=Object.assign({},s||{}); delete o.categories; return o; };
+  try{ return JSON.stringify([a.productivity,st(a.settings),a.homeRepo])===JSON.stringify([b.productivity,st(b.settings),b.homeRepo]); }
+  catch(e){ return false; }
+}
+
+function _notifySaveFailure(e){
+  const now=Date.now(); if(now-_lastSaveWarnAt<15000) return; _lastSaveWarnAt=now;
+  if(typeof prodToast!=='function') return;
+  prodToast(_isQuotaError(e)
+    ?"Your last change couldn't be saved: browser storage is full. Download a backup, then free up space."
+    :"Your last change couldn't be saved ("+((e&&e.message)||'storage error')+").",'error',9000);
+}
+
+/* ── backup status metadata (separate key; written only AFTER the outcome is known) ── */
+function _loadBackupMeta(){
+  try{ const m=JSON.parse(localStorage.getItem(LS_BACKUP_META)||'null'); if(m&&typeof m==='object') Object.assign(_backupMeta,m); }catch(e){}
+  if(!_backupMeta.lastSuccessAt){                    // upgrade path: derive from the newest existing snapshot
+    const l=_getStoredBackups(); const s=Array.isArray(l)?l[0]:null;
+    const t=s?Date.parse(s.exportedAt||s.timestamp||''):NaN;
+    if(isFinite(t)){ _backupMeta.lastSuccessAt=t; if(_backupMeta.status!=='failed') _backupMeta.status='ok'; }
+  }
+}
+function _setBackupMeta(patch){
+  Object.assign(_backupMeta,patch);
+  try{ localStorage.setItem(LS_BACKUP_META,JSON.stringify(_backupMeta)); }catch(e){}
+  _updateBackupIndicator();
+}
+function _updateBackupIndicator(){
+  const st=document.getElementById('pbh-status'), last=document.getElementById('pbh-last'), wrap=document.getElementById('prod-backup-health');
+  if(!st||!last||!wrap) return;
+  const m=_backupMeta, now=Date.now();
+  const ref=Math.max(m.lastSuccessAt||0,m.lastCheckAt||0);
+  let status;
+  if(m.status==='failed') status='Failed';
+  else if(!m.lastSuccessAt||m.status==='pending') status='Pending';
+  else if(_autoBackupEnabled&&now-ref>BACKUP_INTERVAL_MS+2*60*1000) status='Pending';   // overdue (e.g. device slept)
+  else status='Successful';
+  const fmt=t=>new Date(t).toLocaleString('en-PH',{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+  last.textContent='Last Backup: '+(m.lastSuccessAt?fmt(m.lastSuccessAt):'\u2014');
+  st.textContent=status;
+  wrap.dataset.state=status.toLowerCase();
+  let tip=status==='Failed'?('Last attempt failed: '+(m.error||'unknown error')):
+          (m.unchanged&&m.lastCheckAt?'No changes since this backup (checked '+fmt(m.lastCheckAt)+')':'Backups are saved automatically every 10 minutes.');
+  if(!_autoBackupEnabled) tip+=' \u00B7 Auto-backup is off';
+  wrap.title=tip;
+}
+
+/* opts: {reason:'init'|'interval'|'hidden'|'pagehide'|'safety', force:bool, skipIfUnchanged:bool}
+   Called with no args (legacy callers / setInterval) = a normal scheduled backup. */
+function createBackup(opts){
+  const o=(opts&&typeof opts==='object'&&!opts.type)?opts:{};
+  const reason=o.reason||'interval';
+  if(!o.force&&!_autoBackupEnabled){ _updateBackupIndicator(); return false; }   // respect the toggle
+  if(_backupBusy) return false;                                                  // never overlap
+  _backupBusy=true;
+  const now=Date.now();
   try{
-    let backups=[];
-    try{ backups=JSON.parse(localStorage.getItem(LS_BACKUP)||'[]'); }catch(e){ backups=[]; }
-    if(!Array.isArray(backups)) backups=[];
+    _setBackupMeta({status:'pending',lastAttemptAt:now});
     const snap=_buildSnapshot();
     snap._isAutoBackup=true;
-    backups.unshift(snap);
-    if(backups.length>BACKUP_MAX) backups=backups.slice(0,BACKUP_MAX);
-    localStorage.setItem(LS_BACKUP,JSON.stringify(backups));
-  }catch(e){ console.warn('[Productivity] auto-backup error',e); }
+    if(o.skipIfUnchanged){
+      const l=_getStoredBackups(); const newest=Array.isArray(l)?l[0]:null;
+      if(newest&&typeof newest==='object'&&_sameBackupContent(newest,snap)){
+        _setBackupMeta({status:'ok',lastCheckAt:now,unchanged:true,error:null});  // already backed up: nothing new to save
+        return true;
+      }
+    }
+    const res=_saveBackupSnapshot(snap);
+    if(res.ok){
+      _setBackupMeta({status:'ok',lastSuccessAt:now,lastCheckAt:now,unchanged:false,error:null});   // timestamp ONLY after a successful save
+      return true;
+    }
+    _setBackupMeta({status:'failed',error:String((res.error&&res.error.message)||res.error||'unknown error')});
+    console.warn('[Productivity] backup failed ('+reason+')',res.error);
+    if(reason!=='hidden'&&reason!=='pagehide'&&typeof prodToast==='function'){
+      prodToast(_isQuotaError(res.error)
+        ?'Backup failed: browser storage is full. Download a backup file and free up space.'
+        :'Backup failed: '+((res.error&&res.error.message)||'unknown error'),'error',8000);
+    }
+    return false;
+  }catch(e){
+    console.warn('[Productivity] auto-backup error',e);
+    _setBackupMeta({status:'failed',error:String((e&&e.message)||e)});
+    return false;
+  }finally{ _backupBusy=false; }
+}
+
+/* ── triggers: init + every 10 min + page hidden + pagehide (deduplicated by content + busy lock) ── */
+function _initBackupScheduler(){
+  if(_backupSchedulerStarted) return;
+  _backupSchedulerStarted=true;
+  _loadBackupMeta();
+  _updateBackupIndicator();
+  createBackup({reason:'init',skipIfUnchanged:true});
+  setInterval(()=>createBackup({reason:'interval'}),BACKUP_INTERVAL_MS);
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden) createBackup({reason:'hidden',skipIfUnchanged:true}); else _updateBackupIndicator();
+  });
+  window.addEventListener('pagehide',()=>createBackup({reason:'pagehide',skipIfUnchanged:true}));
+  setInterval(_updateBackupIndicator,60*1000);
+}
+
+/* ── startup: archive flags are only inspected, never changed ── */
+function validateArchiveConsistency(){
+  let archived=0; const issues=[];
+  (state.actionItems||[]).forEach(i=>{
+    if(!i||typeof i!=='object') return;
+    if(i.archived===true){ archived++; if(!_isTs(i.archivedAt)) issues.push('"'+(i.title||i.id)+'" is archived but has no archivedAt'); }
+    else if(i.archived!==undefined&&i.archived!==false) issues.push('"'+(i.title||i.id)+'" has a non-boolean archived flag ('+JSON.stringify(i.archived)+')');
+  });
+  issues.forEach(m=>console.warn('[Productivity] archive check: '+m+' \u2014 left unchanged.'));
+  console.info('[Productivity] archive check: '+archived+' archived task(s) preserved; nothing was unarchived.');
 }
 
 /* ── Get stored auto-backups ── */
@@ -3119,6 +3306,25 @@ function _getStoredBackups(){
 }
 
 /* ── Merge restore ── */
+/* ── Task version comparison (Action Items had no updatedAt, so the old check was always 0 > 0) ──
+   version = newest known modification timestamp. Legacy tasks fall back to the timestamps they do have. */
+function _isTs(v){ return typeof v==='number'&&isFinite(v)&&v>0; }
+function _taskVersion(t){
+  if(!t||typeof t!=='object') return 0;
+  let v=0;
+  ['updatedAt','archivedAt','finishTimestamp','pausedAt','startTimestamp','createdTimestamp'].forEach(k=>{ if(_isTs(t[k])&&t[k]>v) v=t[k]; });
+  return v;
+}
+/* Incoming (backup) record replaces the current one ONLY if it is strictly newer. Ties keep the current record. */
+function _incomingTaskWins(cur,inc){
+  if(!cur) return true;
+  if(!inc||typeof inc!=='object') return false;
+  // Legacy guard: current was restored from archive by the old code (archived:false + archivedAt:null, no updatedAt).
+  // That restore can't be dated, so an archived copy in a backup must never override it.
+  if(!_isTs(cur.updatedAt)&&cur.archived===false&&cur.archivedAt===null&&inc.archived===true) return false;
+  return _taskVersion(inc)>_taskVersion(cur);
+}
+
 function _mergeRestore(snap){
   if(snap.productivity){
     ['actionItems','plannerItems','notes','focusSessions'].forEach(key=>{
@@ -3127,7 +3333,9 @@ function _mergeRestore(snap){
       const existing = new Map((state[key]||[]).map(x=>[x.id||JSON.stringify(x),x]));
       incoming.forEach(item=>{
         const k=item.id||JSON.stringify(item), ex=existing.get(k);
-        if(!ex||(item.updatedAt||0)>(ex.updatedAt||0)) existing.set(k,item);
+        if(!ex){ existing.set(k,item); return; }                    // not present now (incl. archived ones): add, never discard
+        const wins = key==='actionItems' ? _incomingTaskWins(ex,item) : (item.updatedAt||0)>(ex.updatedAt||0);
+        if(wins) existing.set(k,item);
       });
       state[key]=[...existing.values()];
     });
@@ -3141,8 +3349,8 @@ function _mergeRestore(snap){
 
 /* ── Replace restore ── */
 function _replaceRestore(snap){
-  // Safety: create an auto-backup first before overwriting
-  createBackup();
+  // Safety: create a backup first before overwriting (forced: must not depend on the Auto-backup toggle)
+  createBackup({force:true,reason:'safety'});
   if(snap.productivity){
     ['actionItems','plannerItems','notes','focusSessions'].forEach(key=>{
       if(snap.productivity[key]!==undefined){
@@ -4701,13 +4909,16 @@ function initBackupRestore(){
     a.download='homeRepo_backup_'+today()+'_'+new Date().toTimeString().slice(0,5).replace(':','')+'.json';
     a.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
-    // Also push to rolling auto-backup store
-    try{
-      let backups=_getStoredBackups();
-      backups.unshift(snap);
-      if(backups.length>BACKUP_MAX) backups=backups.slice(0,BACKUP_MAX);
-      localStorage.setItem(LS_BACKUP,JSON.stringify(backups));
-    }catch(e){}
+    // Also record it in Backup History (same quota-safe path as automatic backups)
+    const res=_saveBackupSnapshot(snap);
+    if(res.ok){
+      const t=Date.now();
+      _setBackupMeta({status:'ok',lastSuccessAt:t,lastCheckAt:t,unchanged:false,error:null});
+      if(typeof prodToast==='function') prodToast('Backup saved.','success',2000);
+    }else{
+      console.warn('[Productivity] manual backup could not be added to Backup History',res.error);
+      if(typeof prodToast==='function') prodToast('Backup file downloaded, but it could not be added to Backup History (browser storage is full).','warn',6000);
+    }
   });
 
   /* ── Restore from file ── */
@@ -4797,6 +5008,7 @@ function initBackupRestore(){
     toggle.addEventListener('change',()=>{
       _autoBackupEnabled = toggle.checked;
       try{ localStorage.setItem('homeRepo_autobackup', _autoBackupEnabled?'true':'false'); }catch(e){}
+      _updateBackupIndicator();
       if(typeof prodToast==='function') prodToast('Auto-backup '+(toggle.checked?'enabled':'disabled')+'.', toggle.checked?'success':'warn', 2000);
     });
   }
@@ -4815,6 +5027,7 @@ function init(){
   // Rollover planner before anything renders — must run after loadState()
   _safeInit('rolloverPlanner', rolloverPlanner);
   _safeInit('validateStateIntegrity', validateStateIntegrity);
+  _safeInit('validateArchiveConsistency', validateArchiveConsistency);
   _safeInit('initNav',                initNav);
   _safeInit('initModal',              initModal);
   _safeInit('initActionItemFilters',  initActionItemFilters);
@@ -4830,7 +5043,7 @@ function init(){
   _safeInit('_initTodaysFocusQuickAdd', _initTodaysFocusQuickAdd);
   _safeInit('_initOpenPlannerBtn',    _initOpenPlannerBtn);
   _safeInit('_initExtendedFeatures',  _initExtendedFeatures);
-  setInterval(createBackup, 10*60*1000);
+  _safeInit('_initBackupScheduler',   _initBackupScheduler);   // init backup + 10-min timer + hidden/pagehide triggers
   console.info('[Productivity Center] loaded. Keys: homeRepo_productivity, homeRepo_productivity_settings, homeRepo_productivity_backup');
 }
 
@@ -5130,15 +5343,19 @@ function _togglePin(item){
    ARCHIVE / RESTORE
 ══════════════════════════════════════════ */
 function _archiveItem(item){
+  const now=Date.now();
   item.archived  = true;
-  item.archivedAt= Date.now();
+  item.archivedAt= now;
+  item.updatedAt = now;
   saveState(); renderActionItems(); renderArchivedItems();
   prodToast('Task archived.','warn');
 }
 
 function _restoreItem(item){
+  const now=Date.now();
   item.archived   = false;
   item.archivedAt = null;
+  item.updatedAt  = now;
   saveState(); renderActionItems(); renderArchivedItems();
   prodToast('Task restored from archive.','success');
 }
@@ -5544,7 +5761,8 @@ function _applyBulkOp(fn, successMsg){
   const ids   = [..._bulkSelected];
   const items = state.actionItems.filter(i=>ids.includes(i.id));
   if(!items.length) return;
-  items.forEach(fn);
+  const _now=Date.now();
+  items.forEach(it=>{ fn(it); it.updatedAt=_now; });   // every bulk operation stamps a version
   saveState();
   _bulkSelected.clear();
   renderActionItems();
@@ -5642,7 +5860,7 @@ function _initBulkActions(){
   if(archBtn) archBtn.addEventListener('click',()=>{
     const n=_bulkSelected.size; if(!n) return;
     if(!window.confirm('Archive '+n+' selected task'+(n>1?'s':'')+'?')) return;
-    _applyBulkOp(item=>{ item.archived=true; item.archivedAt=Date.now(); },'Archived '+n+' tasks.');
+    _applyBulkOp(item=>{ const t=Date.now(); item.archived=true; item.archivedAt=t; item.updatedAt=t; },'Archived '+n+' tasks.');
   });
 
   // Delete — requires confirmation
